@@ -1,0 +1,27 @@
+JV-880 Split Glass for Melodee on the Akai MPC Sample
+Unofficial, non-commercial and unmaintained. No ROMs or support included.
+
+1. Extract the ZIP on a computer. Copy ONLY the folder called
+   sd88me - VST - JV-880 into Melodee/Plugins on your SD card.
+   Do not copy the source folder. Do not install alongside another JV88
+   build. Back up your projects and existing plug-in folder first.
+2. Inside the installed plug-in folder, put your own legally obtained
+   JV-880 v1.0.0 files in jv880-roms/roms/ (create it if necessary):
+
+   jv880_rom1.bin      32768 bytes
+   jv880_rom2.bin     262144 bytes
+   jv880_waverom1.bin 2097152 bytes
+   jv880_waverom2.bin 2097152 bytes
+   jv880_nvram.bin     32768 bytes
+
+   Example from the root of your SD card:
+   Melodee/Plugins/sd88me - VST - JV-880/jv880-roms/roms/jv880_rom1.bin
+
+   Optional: put your own compatible card images under
+   jv880-roms/roms/expansions/ with names like SR-JV80-04_Vintage_Synth.bin.
+3. Safely eject the card. In Melodee load JV-880 on a PLUGIN track, enable
+   plug-in screens and choose B1 PANEL. Give the first scan time to finish.
+   Turn the wheel for patches. Hold SHIFT and turn for banks. Push for lists.
+
+This instrument is not for stock firmware. Do not send or request ROMs.
+Keep the complete source and notices with any redistribution. See source/README.md.
