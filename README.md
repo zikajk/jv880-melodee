@@ -2,7 +2,7 @@
 
 A JV-880 instrument for **Melodee on the Akai MPC Sample**. This unofficial port of [sd88me's plug-in](https://github.com/sd88me/mpc-vst-jv880) adds a screen for three knobs, the data wheel and the hardware buttons. It does not work on stock Sample firmware.
 
-**Unmaintained.** I made this for my own MPC Sample and am sharing it as-is. No support or updates are planned. You can fork it under the [non-commercial licence](LICENSE).
+I made this for my own MPC Sample and wanted to share it with the community. You can fork it under the [non-commercial licence](LICENSE).
 
 [Download the MPC Sample release](https://github.com/zikajk/jv880-melodee/releases/latest) • [Installation and required filenames](INSTALL.txt) • [Credits and licences](NOTICES.md)
 

@@ -1,5 +1,5 @@
 JV-880 Split Glass for Melodee on the Akai MPC Sample
-Unofficial, non-commercial and unmaintained. No ROMs or support included.
+Unofficial, non-commercial release. No ROMs included.
 
 1. Extract the ZIP on a computer. Copy ONLY the folder called
    sd88me - VST - JV-880 into Melodee/Plugins on your SD card.
