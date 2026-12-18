@@ -8,9 +8,15 @@ flags=(-std=c++17 -O2 -pthread -Isrc -Iframework -ffunction-sections -fdata-sect
 link=(-shared -fPIC -Wl,--version-script=exports.map -Wl,--gc-sections -Wl,-s -Wl,-z,defs)
 case ${1:-native} in
   native)
-    "${CXX:-g++}" "${flags[@]}" tests/panel_test.cpp -o build/panel_test
-    build/panel_test
+    for suite in panel storage; do
+      "${CXX:-g++}" "${flags[@]}" "tests/${suite}_test.cpp" -o "build/${suite}_test"
+      "build/${suite}_test"
+    done
+    "${CXX:-g++}" "${flags[@]}" tests/engine_test.cpp src/engine_mcu*.cpp src/engine_pcm.cpp src/engine_resample.cpp -o build/engine_test
+    build/engine_test
     "${CXX:-g++}" "${flags[@]}" "${link[@]}" src/*.cpp -o build/jv880-native.so
+    "${CXX:-g++}" "${flags[@]}" tests/host_test.cpp -ldl -o build/host_test
+    build/host_test
     ;;
   arm64)
     # Keep the Nix cross-linker from embedding build-machine library paths.

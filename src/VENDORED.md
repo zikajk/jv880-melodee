@@ -2,7 +2,7 @@
 
 Melodee fork: `jv880_plugin.cpp` adds read-only `wave_count_<group>` and
 `wave_label_<group>_<index>` (both zero-based) to `v2_get_param` for Split Glass.
-They use the touch skin's wave tables without moving its cursor.
+They use the touch skin's wave tables without moving its cursor. Split Glass 1.0.1 also changes audio and MIDI transport, synchronization, loading, expansion metadata and state handling, factory reload, wave selection and FXM depth. The notes below describe the upstream baseline.
 
 `dsp/` is a vendored copy of [schwung-jv880](https://github.com/charlesvestal/schwung-jv880)'s
 `src/dsp/` (a `plugin_api_v2` build of the JV-880 emulator -- H8/300 MCU core + PCM wavetable

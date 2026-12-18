@@ -1,6 +1,6 @@
 # Attribution and redistribution
 
-Split Glass is an unofficial modification of [sd88me's MPC JV-880 2.0.4](https://github.com/sd88me/mpc-vst-jv880/tree/25f7527c675198a5d9635fd021b64017c062fdb9). The manufacturer string, plug-in ID and parameter order stay unchanged for compatibility. This is not a release by sd88me. The Melodee port by zikajk adds the panel, control map, EDIT pages, favourites storage and read-only wave queries. It omits the upstream touchscreen artwork and build history.
+Split Glass is an unofficial modification of [sd88me's MPC JV-880 2.0.4](https://github.com/sd88me/mpc-vst-jv880/tree/25f7527c675198a5d9635fd021b64017c062fdb9). The manufacturer string, plug-in ID and parameter order stay unchanged for compatibility. This is not a release by sd88me. The Melodee port by zikajk adds the panel, control map, EDIT pages, favourites storage and read-only wave queries. It omits the upstream touchscreen artwork and build history. Version 1.0.1 also modifies the engine's transport, loading and control logic and the SDK wrapper's state and program handling.
 
 The plug-in and port are distributed under the **original MAME-derived terms** in [LICENSE](LICENSE), not the licence of modern MAME. Do not sell the plug-in or use it in a commercial product or activity. When redistributing the modified work include the complete source, notices, terms and disclaimers. The release ZIP includes the source alongside the installation folder. The separately licensed components below retain their own licences.
 

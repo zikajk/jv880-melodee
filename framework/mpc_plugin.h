@@ -353,6 +353,8 @@ public:
     virtual void parameterChanged(int index, float plainValue) { (void)index; (void)plainValue; }
     // Optional: extra state beyond parameters (sequencer patterns, sample data...).
     virtual void saveExtraState(std::vector<uint8_t>& out) { (void)out; }
+    virtual bool validExtraState(const uint8_t*, size_t) const { return true; }
+    virtual bool persistent(int) const { return true; }
     virtual void loadExtraState(const uint8_t* data, size_t size) { (void)data; (void)size; }
     // Optional: custom value text. Return false to use the default formatting.
     virtual bool formatValue(int index, float plainValue, std::string& out) { (void)index; (void)plainValue; (void)out; return false; }
@@ -379,7 +381,7 @@ public:
     int   getInt(int i) const { return (int)std::lround(get(i)); }
     void  setNormalised(int i, float norm)
     {
-        if (i < 0 || i >= numParams()) return;
+        if (i < 0 || i >= numParams() || !std::isfinite(norm)) return;
         norm = clamp(norm, 0.0f, 1.0f);
         values_[(size_t)i]->store(norm, std::memory_order_relaxed);
         parameterChanged(i, params_[(size_t)i].toPlain(norm));
@@ -500,8 +502,9 @@ public:
             const std::string& id = params_[(size_t)i].id;
             out.push_back((uint8_t)clamp<size_t>(id.size(), 0, 255));
             for (size_t k = 0; k < id.size() && k < 255; ++k) out.push_back((uint8_t)id[k]);
-            putF32(get(i));
-            putF32(getNormalised(i));
+            const bool keep = persistent(i);
+            putF32(keep ? get(i) : 0);
+            putF32(keep ? getNormalised(i) : 0);
         }
         std::vector<uint8_t> extra;
         saveExtraState(extra);
@@ -516,29 +519,34 @@ public:
         size_t pos = 4;
         auto getU32 = [&](uint32_t& v) { if (pos + 4 > size) return false; v = 0; for (int i = 0; i < 4; ++i) v |= (uint32_t)data[pos + (size_t)i] << (8 * i); pos += 4; return true; };
         uint32_t version = 0, n = 0;
-        if (!getU32(version) || !getU32(n)) return false;
+        if (!getU32(version) || !getU32(n) || (version != 1 && version != 2) || !n || n > 4096) return false;
+        std::vector<std::pair<int, float>> pending;
         for (uint32_t k = 0; k < n; ++k)
         {
             if (pos >= size) return false;
             uint8_t idLen = data[pos++];
-            if (pos + idLen + 4 > size) return false;
+            if (!idLen || pos + idLen + 4 > size) return false;
             std::string id(reinterpret_cast<const char*>(data + pos), idLen); pos += idLen;
             uint32_t bits; getU32(bits); float plain; std::memcpy(&plain, &bits, 4);
             float norm = -1.0f;
             if (version >= 2) { if (pos + 4 > size) return false; getU32(bits); std::memcpy(&norm, &bits, 4); }
+            if (!std::isfinite(plain) || !std::isfinite(norm) || (version == 2 && (norm < 0 || norm > 1))) return false;
             for (int i = 0; i < numParams(); ++i)
             {
+                if (!persistent(i)) continue;
                 if (params_[(size_t)i].id != id) continue;
                 const Param& pr = params_[(size_t)i];
                 if (norm >= 0.0f && norm <= 1.0f && std::fabs(pr.toPlain(norm) - plain) <= 1e-4f * (1.0f + std::fabs(plain)))
-                    setNormalised(i, norm);
+                    pending.emplace_back(i, norm);
                 else
-                    set(i, plain);
+                    pending.emplace_back(i, pr.toNormalised(plain));
                 break;
             }
         }
         uint32_t extraLen = 0;
-        if (getU32(extraLen) && pos + extraLen <= size && extraLen > 0) loadExtraState(data + pos, extraLen);
+        if (!getU32(extraLen) || extraLen != size - pos || !validExtraState(data + pos, extraLen)) return false;
+        for (auto v : pending) setNormalised(v.first, v.second);
+        if (extraLen) loadExtraState(data + pos, extraLen);
         stateLoadPending_.store(true, std::memory_order_release);
         return true;
     }
@@ -619,7 +627,7 @@ protected:
     std::vector<Param> params_;
     std::vector<std::atomic<float>*> values_;   // heap-allocated so the vector can grow during construction
     std::vector<Program> programs_;
-    int currentProgram_ = 0;
+    std::atomic<int> currentProgram_{0};
     double sampleRate_ = 44100.0;
     int blockSize_ = 128;
     bool prepared_ = false;

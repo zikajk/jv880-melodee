@@ -154,7 +154,7 @@ struct Canvas {
         string note=p.message;
         if(note.empty() && p.loading) note="LOADING CARD";
         if(note.empty() && p.first()<0) note="ALL TONES OFF";
-        if(note.empty() && p.shift) note=string("SHIFT + WHEEL   ")+(browse?"10 ROWS":play&&!lanes?"BANK":p.view==Panel::Tone?"TONE":lanes?"LANE":"ROW");
+        if(note.empty() && p.shift) note=browse?"- BANK   + PATCH":play&&!lanes?"PUSH  BROWSE":p.view==Panel::Tone?"PUSH  TONES":"WHEEL  SELECT";
         if(!note.empty()) {text(w/2,y,note,lcd,small,1,w-10);return;}
         int count=p.tone()>=0 && !compact?3:2;
         string labels[]={"WHEEL","PUSH","MUTE"};

@@ -1,28 +1,7 @@
-// JV-880 for MPC / Force: the MPC Plugin SDK front end (framework/mpc_plugin.h) around the unchanged JV-880 engine
-// (src/dsp/jv880_plugin.cpp, a Schwung plugin_api_v2 module: nukeykt/giulioz core, patch browser, NVRAM parameters, state).
-//
-// Signal flow: host MIDI -> CC 20-35 / NRPN parameter control (as 1.x) or the engine -> the engine's own emulator thread fills a
-// ring at 44.1 kHz -> render_block(128 frames, int16) -> a 128-frame FIFO here -> the host's block (any size).
-//
-// Parameters: the 1.0.9 build's 472 in the same order (params.json -> tools/sdk/gen_sdk_params.py -> params_gen.h).
-//   * value params (kPolled): a host change goes to the engine as its own set_param string. The engine changes most of them by
-//     itself (a patch load rewrites every NVRAM value, macros move, bank steps), so a worker thread reads them back and tells the host.
-//     Whole-number and option params settle toward the direction of a Q-Link / wheel move, so a small turn always moves one step
-//     (the 1.x wrapper's settle(); PATCH also counts any move up to 10 % of its range as one step).
-//   * momentary verbs (kMomentary): 0 -> 1 fires the verb once (the engine fires on any value, so only the rising edge is sent), then
-//     the param drops back to 0. PATCH -/+ (kStep) nudge PATCH. List tiles (kTile) fire on a tap and show the engine's "<key>_on".
-//   * text readouts (kText): the value text is the engine's text; the value is a counter bumped when the text changes, because the
-//     host only re-reads a param's text when its value moves.
-//   * front-end functions (kLocal, no engine key): RANDOM loads a random patch from every bank. Favourites live in the MPC's own
-//     PRESET list (the VST programs): +FAV opens the naming keyboard on the patch's name; SAVE stores the patch with its edits (the engine's state: bank, patch,
-//     edited bytes) under the typed name in the first free slot, -FAV deletes the favourite that is picked. Program 0 is "Current patch" (picking it does nothing). The
-//     slots are kept in <plugin folder>/jv880-favourites.dat, shared by every project.
-//   * ui_open (kUi): which drawn pick-list the skin shows; never reaches the engine.
-// Parameter 0 is OCTAVE. The host nudges parameter 0 to its far end and back on every prepare: a change applies only after it has
-// held for ~40 ms, and a pair that ends where it started does nothing.
-// State: the engine's own "state" JSON (mode, patch, the edited patch bytes) is the truth; it travels as the SDK chunk's extra state.
-// While the SDK chunk restores parameter values nothing is written to the engine (a stored PATCH would reload the patch over its edits).
-// A project saved by the 1.x wrapper build stored only that JSON as its chunk: it is still read (effSetChunk is wrapped below).
+// Split Glass VST2 front end. Live MIDI and PCM use separate bounded queues.
+// A worker applies coalesced MIDI controls, reads dependent parameters, and
+// updates the panel. Local commands use PANEL only; their old VST indices
+// remain reserved for compatibility. See src/VENDORED.md for engine origins.
 
 #include "mpc_plugin.h"
 #include "mpc_resources.h"
@@ -30,6 +9,7 @@
 #include "dsp/plugin_api_v1.h"
 #include "params_gen.h"
 #include "screen/draw.h"
+#include "storage.h"
 
 #include <pthread.h>
 #include <fstream>
@@ -126,6 +106,8 @@ public:
             p.automatable = !(s.flags & kNoAuto);
             addParam(p);
         }
+        std::fill_n(nrpn_,16,-1);
+        for (auto& v : controls_) v.store(-1);
         const size_t n = (size_t)kNumParams;
         held_ = new std::atomic<bool>[n];
         release_ = new std::atomic<bool>[n];
@@ -161,13 +143,22 @@ public:
         addProgram("Current patch", {});
         for (int i = 0; i < kFavSlots; ++i) addProgram("--", {});
         loadFavs();
-        worker_ = std::thread(&JV880Plugin::workerMain, this);
+        // The worker starts at effOpen, after the host and effect are connected.
     }
 
     ~JV880Plugin() override
     {
         quit_.store(true);
         if (worker_.joinable()) worker_.join();
+        // No more screen input or worker access. Drain accepted storage actions
+        // without host callbacks before disposing of the working patch.
+        std::unique_lock<std::mutex> guard(panelMutex_);
+        while (!panel_.actions.empty()) {
+            auto action = panel_.actions.front(); panel_.actions.pop_front();
+            if (action.kind == glass::Action::Save || action.kind == glass::Action::Remove)
+                panelAction(action, nowMs(), guard);
+        }
+        guard.unlock();
         if (inst_) api_->destroy_instance(inst_);
         pthread_mutex_destroy(&lock_);
         delete[] held_;
@@ -189,7 +180,7 @@ public:
     void setHostBlock(int frames, bool announced = false)
     {
         if (!inst_) return;
-        Lock l(this);   // prepare() and process() can both come here: compare, store and send as one
+        // host_block only updates an atomic ring target.
         if (announced ? frames == hostBlock_ : frames <= hostBlock_) return;
         hostBlock_ = frames;
         char b[16];
@@ -199,6 +190,10 @@ public:
 
     void reset() override
     {
+        pos_ = kBlock;
+        pend0At_.store(0);
+        std::fill_n(nrpn_,16,-1);
+        std::fill_n(nrpnMsb_,16,0);
         store(kUiParam, 0.0f);
         notifyUi_.store(true);
     }
@@ -211,11 +206,15 @@ public:
         for (int k = 0; k < ctx.numMidiEvents; ++k)
         {
             const mpc::MidiEvent& e = ctx.midi[k];
-            if (midiControl(e)) continue;
             if (e.size < 1) continue;
-            uint8_t m[3] = {e.data[0], e.data[1], e.data[2]};
-            Lock l(this);
-            api_->on_midi(inst_, m, e.size > 3 ? 3 : e.size, kMidiSourceExternal);
+            if (e.status() == 0xb0 && e.size >= 3) {
+                int cc = e.data[1];
+                if ((cc >= 20 && cc <= 35) || cc == 99 || cc == 98 || cc == 101 || cc == 100 || cc == 6 || cc == 38) {
+                    if (midiControl(e)) continue;
+                }
+            }
+            if (e.status() == 0xc0 && e.size >= 2) { queueControl(presetIndex_,e.data[1]); continue; }
+            api_->on_midi(inst_, e.data, std::min<int>(e.size,3), kMidiSourceExternal);
         }
         float* L = ctx.outputs[0];
         float* R = ctx.numOutputs > 1 ? ctx.outputs[1] : nullptr;
@@ -223,7 +222,6 @@ public:
         {
             if (pos_ >= kBlock)
             {
-                Lock l(this);
                 api_->render_block(inst_, block_, kBlock);
                 pos_ = 0;
             }
@@ -241,7 +239,7 @@ public:
         const PSpec& s = g_pspecs[index];
         if (s.flags & kAnchor) { hostMoved_[index].store(true); return; }   // an envelope's fixed start level: put back
         if (s.flags & kUi) return;
-        if (s.flags & kLocal) { localChanged(index, s, plain); return; }
+        if (s.flags & kLocal) { store(index, 0); return; } // panel actions never run from host data
         hostAt_[index].store(nowMs());
         if (loading_.load()) return;             // an SDK chunk is restoring values: the engine state follows as extra state
         if ((s.flags & kChoice) && get(kUiParam) > 0.5f)   // a pick from the open drawn list closes it
@@ -266,7 +264,7 @@ public:
             tilesDue_.store(true);   // a tile, a page arrow or a bank step: every tile's lit state may have changed
             return;
         }
-        // whole numbers and options: settle toward the move (see settle()), then send
+        // Only relative controls use directional settling. Round absolute values to nearest.
         const float span = s.max - s.min;
         float v = plain;
         bool pinned = false;
@@ -343,14 +341,15 @@ public:
                 steps = std::round(cur) + (float)relative;
             else
             {
-                steps = settle(pos, cur, last);
+                steps = nudged ? settle(pos, cur, last) : std::round(pos);
                 if (nudged) stale_[index].store(-1.0f);   // a set to a value: a later set near the control's old value is a value too
             }
             lastPos_[index].store(seen);
             if (s.nudgePct > 0) trace(t_absolute ? 'M' : 'H', index, pos, cur, last, stale, how, relative, std::min(std::max(steps, 0.0f), span));
             steps = std::min(std::max(steps, 0.0f), span);
             v = s.min + steps;
-            // Where it landed reaches the host from the worker, ~10 ms later (as 1.x reported the engine's value): the host's own
+            if (!nudged) store(index,v); // absolute pots, host automation and MIDI agree immediately
+            // Relative controls: where it landed reaches the host from the worker, ~10 ms later (as 1.x reported the engine's value): the host's own
             // value is left as it set it until then, so a set reads back unchanged (host_sim's sweep checks that).
             if (std::fabs(getNormalised(index) * span - steps) > 0.001f)
             {
@@ -410,26 +409,32 @@ public:
         out.assign(s.begin(), s.end());
     }
 
+    bool persistent(int i) const override { return !(g_pspecs[i].flags & (kMomentary | kLocal | kUi)); }
+    bool validExtraState(const uint8_t* data, size_t size) const override
+    {
+        std::string canonical;
+        return glass::parseState({reinterpret_cast<const char*>(data), size}, canonical);
+    }
     void loadExtraState(const uint8_t* data, size_t size) override
     {
-        if (!data || !size) return;
-        ignoreProgUntil_.store(nowMs() + 2000);   // the host re-picks the saved program after a project load: the project's patch wins
-        kbOpen_.store(false);
-        kbDirty_.store(true);
-        applyState(std::string(reinterpret_cast<const char*>(data), strnlen(reinterpret_cast<const char*>(data), size)));
+        loadLegacy(reinterpret_cast<const char*>(data), size);
     }
-
-    // A project saved by the 1.x wrapper build: its chunk is the engine's state JSON, NUL-terminated. Called from the wrapped effSetChunk.
     bool loadLegacy(const char* data, size_t size)
     {
-        if (!data || !size) return false;
-        std::string s(data, strnlen(data, size));
-        size_t b = s.find_first_not_of(" \t\r\n");
-        if (b == std::string::npos || s[b] != '{') return false;
-        ignoreProgUntil_.store(nowMs() + 2000);
-        kbOpen_.store(false);
-        kbDirty_.store(true);
-        applyState(s);
+        std::string state;
+        if (!data || !glass::parseState({data, size}, state)) return false;
+        std::lock_guard<std::mutex> guard(panelMutex_);
+        cancelSelection();
+        for (auto& value : controls_) value.store(-1);
+        pend0At_.store(0);
+        lastProgram_ = currentProgram();
+        programDue_ = 0;
+        if (hasScreen_ && panel_.ready) remember();
+        applyState(state);
+        panel_.playingFav = -1;
+        panel_.loading = true;
+        loadStarted_ = nowMs();
+        resnapshot_ = true;
         return true;
     }
 
@@ -514,24 +519,31 @@ private:
         hostMoved_[s.stepTarget].store(true);
     }
 
-    // CC 20-35 -> the first page's controls, NRPN n -> parameter n (1.x). Set as a touch would; the worker tells the host.
-    bool midiControl(const mpc::MidiEvent& e)
-    {
-        if ((e.data[0] & 0xF0) != 0xB0 || e.size < 3) return false;
-        const int cc = e.data[1] & 127, v = e.data[2] & 127;
-        if (cc >= 20 && cc <= 35 && g_ccMap[cc - 20] >= 0) { ccSet(g_ccMap[cc - 20], v / 127.0f); return true; }
+    // Audio producer, worker consumer. Keep note and sustain traffic on the
+    // independent live MIDI queue. CC edits may be coalesced, never note-offs.
+    std::atomic<int> controls_[kNumParams];
+    void queueControl(int i, int value) {
+        if (i>=0 && i<kNumParams && !(g_pspecs[i].flags & (kUi | kLocal | kReadOnly | kText)))
+            controls_[i].store(value);
+    }
+    bool midiControl(const mpc::MidiEvent& e) {
+        const int cc=e.data[1], v=e.data[2]&127, ch=e.channel();
+        if (cc>=20 && cc<=35) { queueControl(g_ccMap[cc-20], v*129); return true; }
         if (!kHasNrpn) return false;
-        if (cc == 99) { nrpn_ = (v << 7) | (nrpn_ >= 0 ? nrpn_ & 127 : 0); return true; }
-        if (cc == 98) { nrpn_ = (nrpn_ >= 0 ? nrpn_ & ~127 : 0) | v; return true; }
-        if (cc == 101 || cc == 100) { nrpn_ = -1; return false; }   // an RPN (bend range ...): the engine's
-        if (nrpn_ >= 0 && nrpn_ < kNumParams && cc == 6) { nrpnMsb_ = v; ccSet(nrpn_, v / 127.0f); return true; }
-        if (nrpn_ >= 0 && nrpn_ < kNumParams && cc == 38) { ccSet(nrpn_, (nrpnMsb_ * 128 + v) / 16383.0f); return true; }
-        return false;
+        int& nrpn = nrpn_[ch];
+        if (cc==99) { nrpn=(v<<7) | (nrpn>=0 ? nrpn&127 : 0); return true; }
+        if (cc==98) { nrpn=(nrpn>=0 ? nrpn&~127 : 0) | v; return true; }
+        if (cc==101 || cc==100) { nrpn=-1; return false; }
+        if (nrpn<0 || nrpn>=kNumParams) return false;
+        if (cc==6) nrpnMsb_[ch]=v;
+        int raw=cc==6 ? v*129 : nrpnMsb_[ch]*128+v;
+        queueControl(nrpn,nrpn==presetIndex_ ? int(std::lround(raw*g_pspecs[nrpn].max/16383.f)) : raw);
+        return true;
     }
 
     void ccSet(int i, float norm)
     {
-        if (i < 0 || i >= kNumParams || (g_pspecs[i].flags & kUi)) return;
+        if (i < 0 || i >= kNumParams || (g_pspecs[i].flags & (kUi | kLocal))) return;
         const mpc::Param& p = param(i);
         const float span = p.max - p.min;
         if (span > 0) norm = std::round(norm * span) / span;   // onto a step: a direct set, not a nudge
@@ -572,6 +584,18 @@ private:
         if (!inst_) return;
         const long long now = nowMs();
         ++tick_;
+        for (int i=0; i<kNumParams; ++i) {
+            if (controls_[i].load(std::memory_order_relaxed)<0) continue;
+            int v=controls_[i].exchange(-1);
+            if (v<0) continue;
+            if (i==presetIndex_) {
+                std::lock_guard<std::mutex> guard(panelMutex_);
+                cancelSelection(); programDue_=0;
+                if (panel_.ready && v<panel_.total) changeSound(v,-1,now);
+                else if (!hasScreen_) selectPatch(v);
+            }
+            else ccSet(i,v/16383.f);
+        }
         if (tick_ % 50 == 0) flushTrace();
         const long long p0 = pend0At_.load();
         if (p0 && (force || now - p0 >= 40))
@@ -588,16 +612,22 @@ private:
         }
         for (int i = 0; i < kNumParams; ++i)
             if (release_[i].exchange(false)) { held_[i].store(false); pushValue(i, 0.0f); }
-        {   // a favourite picked in the MPC's PRESET list (not the re-pick that follows a project load: the project's patch wins)
-            const int prog = currentProgram();
-            if (prog != lastProgram_)
-            {
+        {
+            // Melodee reselects an existing program via another slot for 150 ms.
+            // Wait for the settled selection, not an arbitrary post-restore blackout.
+            std::lock_guard<std::mutex> guard(panelMutex_);
+            int prog = currentProgram();
+            if (prog != lastProgram_) {
+                cancelSelection();
                 lastProgram_ = prog;
-                if (prog > 0 && now >= ignoreProgUntil_.load()) loadFav(prog - 1);
+                programDue_ = prog > 0 ? now + 190 : 0;
+            }
+            if (programDue_ && now >= programDue_) {
+                programDue_ = 0;
+                if (panel_.ready) changeSound(-1,prog-1,now);
+                else loadFav(prog-1);
             }
         }
-        if (kbDirty_.exchange(false)) { pushValue(kKbOpen, kbOpen_.load() ? 1.0f : 0.0f); wantDisplay_ = true; }
-        if (favDirty_.exchange(false)) { saveFavs(); wantDisplay_ = true; }   // new names in the PRESET list and the status text
         if (notifyUi_.exchange(false)) { t_pushing = kUiParam; notifyHostParameterChanged(kUiParam); t_pushing = -1; }
         if (resync_.exchange(false))
         {
@@ -665,9 +695,8 @@ private:
             if (!(s.flags & kPolled)) continue;
             if (i == 0 && pend0At_.load()) continue;   // OCTAVE not applied yet
             if ((s.flags & kReadOnly) ? !(moved || revChanged || told_[i] < -1.0e8f) : !(moved || due)) continue;
-            // while the host is still moving it (an envelope handle or a cell being dragged), don't send the engine's value back
-            // under the finger: it would fight the drag. Read it back once the drag has rested for 300 ms.
-            if (!force && now - hostAt_[i].load() < 300) { if (moved) hostMoved_[i].store(true); continue; }
+            // Leave relative controls alone until a turn stops. Absolute pots need no hold-off.
+            if (!force && s.nudgePct > 0 && now - hostAt_[i].load() < 300) { if (moved) hostMoved_[i].store(true); continue; }
             if (!engineGet(s.key, buf, sizeof buf)) continue;
             float v = (float)std::atof(buf);
             v = std::min(std::max(v, s.min), s.max);
@@ -702,72 +731,22 @@ private:
         }
     }
 
-    // ---- random patch, favourites (kLocal) ---------------------------------------------------------------------------------------
-    static constexpr int kRandom = 506, kFavSave = 507, kFavDelete = 508, kFavText = 509, kFavSlots = 64;
-    struct Fav { bool used = false; std::string name, state; };
-
+    // Program labels are immutable once exposed to the host. BROWSE uses
+    // the live slot names even on hosts that cache their program list.
+    static constexpr int kRandom = 506, kFavText = 509, kFavSlots = glass::slots;
+    using Fav = glass::Fav;
     static std::string favFile() { return dataDir() + "/jv880-favourites.dat"; }
-
-    // "JVF1", slot count, then per slot: used (1 byte), name length + name, state length + state (u32 little endian lengths)
+    static std::string legacyFile() { return mpc::detail::computePluginFolder() + "/jv880-favourites.dat"; }
     void loadFavs()
     {
-        std::lock_guard<std::mutex> g(favMu_);
-        favs_.assign(kFavSlots, Fav());
-        std::ifstream f(favFile(), std::ios::binary);
-        if (!f) f.open(mpc::detail::computePluginFolder() + "/jv880-favourites.dat", std::ios::binary);
-        char magic[4] = {};
-        uint32_t n = 0;
-        if (f.read(magic, 4) && !std::memcmp(magic, "JVF1", 4) && f.read(reinterpret_cast<char*>(&n), 4))
-            for (uint32_t i = 0; i < n && i < (uint32_t)kFavSlots; ++i)
-            {
-                char used = 0;
-                uint32_t ln = 0, ls = 0;
-                if (!f.read(&used, 1) || !f.read(reinterpret_cast<char*>(&ln), 4) || ln > 256) break;
-                std::string name(ln, '\0');
-                if (ln && !f.read(&name[0], ln)) break;
-                if (!f.read(reinterpret_cast<char*>(&ls), 4) || ls > (uint32_t)kStateMax) break;
-                std::string st(ls, '\0');
-                if (ls && !f.read(&st[0], ls)) break;
-                favs_[i].used = used != 0 && ls > 0;
-                favs_[i].name = name;
-                favs_[i].state = st;
-            }
-        for (int i = 0; i < kFavSlots; ++i) nameProgram(i);
-    }
-
-    void saveFavs()   // worker thread: a snapshot under the lock, then the file (.tmp + rename)
-    {
-        std::vector<Fav> snap;
-        { std::lock_guard<std::mutex> g(favMu_); snap = favs_; }
-        const std::string tmp = favFile() + ".tmp";
-        {
-            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            if (!f) return;
-            const uint32_t n = (uint32_t)snap.size();
-            f.write("JVF1", 4);
-            f.write(reinterpret_cast<const char*>(&n), 4);
-            for (const Fav& v : snap)
-            {
-                const char used = v.used ? 1 : 0;
-                const uint32_t ln = (uint32_t)v.name.size(), ls = (uint32_t)v.state.size();
-                f.write(&used, 1);
-                f.write(reinterpret_cast<const char*>(&ln), 4);
-                f.write(v.name.data(), ln);
-                f.write(reinterpret_cast<const char*>(&ls), 4);
-                f.write(v.state.data(), ls);
-            }
-        }
-        std::rename(tmp.c_str(), favFile().c_str());
-    }
-
-    void nameProgram(int i)   // favMu_ held
-    {
-        programs_[(size_t)i + 1].name = std::to_string(i + 1) + " " + (favs_[(size_t)i].used ? favs_[(size_t)i].name : std::string("--"));
+        favs_.resize(kFavSlots);
+        if (!glass::readBank(favFile(), legacyFile(), favs_)) panel_.notice("FAVOURITES ERROR", nowMs());
+        for (int i = 0; i < kFavSlots; ++i)
+            programs_[i + 1].name = std::to_string(i + 1) + " " + (favs_[i].used ? favs_[i].name : "--");
     }
 
     std::string localText(int i)
     {
-        if (i == kFavName) { std::lock_guard<std::mutex> g(kbMu_); return kbName_ + "_"; }
         if (i != kFavText) return "";
         int n = 0;
         { std::lock_guard<std::mutex> g(favMu_); for (const Fav& v : favs_) n += v.used ? 1 : 0; }
@@ -787,123 +766,9 @@ private:
     {
         char b[24];
         std::snprintf(b, sizeof b, "%d", index);
-        engineSet("preset", b);
+        engineSet("factory_reload", b);
         for (int i = 0; i < kNumParams; ++i)   // PATCH reads back on the next pass (the patch signature change sweeps the rest)
             if (!std::strcmp(g_pspecs[i].key, "preset")) { told_[i].store(-1.0e9f); hostMoved_[i].store(true); }
-    }
-
-    // ---- the naming keyboard (+FAV) ----------------------------------------------------------------------------------------------
-    void typeKey(int k)   // kbMu_ held; k = 0 .. kKbCount - 1
-    {
-        const int nchars = (int)sizeof kKbChars - 1;
-        if (k <= nchars)   // a character or space
-        {
-            if ((int)kbName_.size() >= kFavNameMax) return;
-            char c = k < nchars ? kKbChars[k] : ' ';
-            const bool cap = kbName_.empty() || kbName_.back() == ' ';
-            if (c >= 'A' && c <= 'Z')
-            {
-                if (cap == kbShift_) c = (char)(c - 'A' + 'a');   // a capital at the start and after a space; SHIFT flips the next letter
-                kbShift_ = false;
-            }
-            kbName_ += c;
-        }
-        else if (k == nchars + 1) { if (!kbName_.empty()) kbName_.pop_back(); }
-        else if (k == nchars + 2) kbShift_ = !kbShift_;
-    }
-
-    void closeKeyboard()
-    {
-        if (kbOpen_.exchange(false)) kbDirty_.store(true);
-    }
-
-    void saveTyped()
-    {
-        Fav v;
-        {
-            std::lock_guard<std::mutex> g(kbMu_);
-            v = kbPending_;
-            v.name = kbName_;
-        }
-        while (!v.name.empty() && v.name.back() == ' ') v.name.pop_back();
-        if (v.name.empty()) v.name = "Favourite";
-        closeKeyboard();
-        if (!v.used) return;
-        int slot = -1;
-        {
-            std::lock_guard<std::mutex> g(favMu_);
-            for (int i = 0; i < kFavSlots && slot < 0; ++i) if (!favs_[(size_t)i].used) slot = i;
-            if (slot >= 0) { favs_[(size_t)slot] = v; nameProgram(slot); }
-        }
-        if (slot >= 0) favDirty_.store(true);
-    }
-
-    void localChanged(int index, const PSpec& s, float plain)
-    {
-        (void)s;
-        if (plain < 0.5f) { held_[index].store(false); return; }
-        if (held_[index].exchange(true)) return;
-        release_[index].store(true);   // a momentary: back to 0 on the next worker pass
-        char b[128];
-        if (index == kRandom)
-        {
-            const int n = engineGet("total_patches", b, sizeof b) ? std::atoi(b) : 0;
-            if (n > 1)
-            {
-                const int cur = engineGet("preset", b, sizeof b) ? std::atoi(b) : -1;
-                int r;
-                do r = (int)(rng_() % (uint32_t)n); while (r == cur);
-                selectPatch(r);
-            }
-            return;
-        }
-        const long long now = nowMs();
-        if (index == kFavSave || (index >= kKbFirst && index < kKbFirst + kKbCount))
-        {
-            if (now - lastFire_[(size_t)index] < 250) return;   // the MPC can report one tap on a drawn key as two presses
-            lastFire_[(size_t)index] = now;
-        }
-        if (index == kFavSave)   // the naming keyboard: it takes the patch as it is now, SAVE stores it under the typed name
-        {
-            Fav v;
-            v.state = engineState();
-            if (engineGet("patch_name", b, sizeof b)) v.name = b;
-            while (!v.name.empty() && v.name.back() == ' ') v.name.pop_back();
-            if (v.state.empty() || v.state[0] != '{') return;
-            if (v.name.size() > (size_t)kFavNameMax) v.name.resize((size_t)kFavNameMax);
-            v.used = true;
-            {
-                std::lock_guard<std::mutex> g(kbMu_);
-                kbPending_ = v;
-                kbName_ = v.name;
-                kbShift_ = false;
-            }
-            kbOpen_.store(true);
-            kbDirty_.store(true);
-            return;
-        }
-        if (index >= kKbFirst && index < kKbFirst + kKbCount)
-        {
-            if (!kbOpen_.load()) return;
-            const int k = index - kKbFirst, nchars = (int)sizeof kKbChars - 1;
-            if (k == nchars + 3) { closeKeyboard(); return; }   // CANCEL
-            if (k == nchars + 4) { saveTyped(); return; }       // SAVE
-            { std::lock_guard<std::mutex> g(kbMu_); typeKey(k); }
-            kbDirty_.store(true);
-            return;
-        }
-        if (index == kFavDelete)   // the favourite that is picked now
-        {
-            const int prog = currentProgram();
-            if (prog < 1) return;
-            bool had;
-            {
-                std::lock_guard<std::mutex> g(favMu_);
-                had = favs_[(size_t)prog - 1].used;
-                if (had) { favs_[(size_t)prog - 1] = Fav(); nameProgram(prog - 1); }
-            }
-            if (had) favDirty_.store(true);
-        }
     }
 
 public:
@@ -982,21 +847,14 @@ private:
     std::vector<uint32_t> textHash_;
     std::mutex favMu_;
     std::vector<Fav> favs_;
-    std::mutex kbMu_;
-    std::string kbName_;                 // the name being typed
-    Fav kbPending_;                      // the patch taken when +FAV was pressed
-    bool kbShift_ = false;
-    std::atomic<bool> kbOpen_{false}, kbDirty_{false};
-    std::vector<long long> lastFire_ = std::vector<long long>((size_t)kNumParams, 0);
     std::mt19937 rng_{std::random_device{}()};
-    std::atomic<bool> favDirty_{false};
-    std::atomic<long long> ignoreProgUntil_{0};
+    long long programDue_ = 0; // panelMutex_
     int lastProgram_ = 0;   // worker thread
     std::string lastState_;
     int16_t block_[kBlock * 2] = {0};
     int pos_ = kBlock;
-    int hostBlock_ = 0;   // the largest host block seen (frames), as told to the engine
-    int nrpn_ = -1, nrpnMsb_ = 0;
+    std::atomic<int> hostBlock_{0};   // the largest host block seen (frames), as told to the engine
+    int nrpn_[16]{}, nrpnMsb_[16]{};
     uint32_t lastRev_ = 0, patchSig_ = 0;
     int cursor_ = 0;
     static const int kSweep = 24;

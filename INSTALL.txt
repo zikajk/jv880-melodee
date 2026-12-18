@@ -21,7 +21,12 @@ Unofficial, non-commercial release. No ROMs included.
    jv880-roms/roms/expansions/ with names like SR-JV80-04_Vintage_Synth.bin.
 3. Safely eject the card. In Melodee load JV-880 on a PLUGIN track, enable
    plug-in screens and choose B1 PANEL. Give the first scan time to finish.
-   Turn the wheel for patches. Hold SHIFT and turn for banks. Push for lists.
+   Turn the wheel for patches. Push for BROWSE. Press - to choose a bank
+   with the wheel, then + to choose a patch. Push again to exit.
+
+Updating from Split Glass 1.0.0: back up the entire folder first. Merge the
+new files into it. Do not delete or replace jv880-roms: this holds your
+ROMs, cards and jv880-favourites.dat. The first launch rebuilds the index.
 
 This instrument is not for stock firmware. Do not send or request ROMs.
 Keep the complete source and notices with any redistribution. See source/README.md.

@@ -25,11 +25,16 @@ int main() {
     assert(p.actions.empty());event(SAMPLE_SCREEN_ERASE);assert(p.actions.front().kind==Action::Remove);p.actions.clear();push();
     step(-1);check(476,477,247);turn(1);push();check(286,288,289);assert(p.keys()==1);
     turn(1);assert(p.actions.front().id==287 && p.actions.front().value==1 && p.keys()==3);
-    event(SAMPLE_SCREEN_ERASE);assert(p.v[287]==0);step(3);turn(4);check(487,-1,484);
-    turn(1,true);check(495,-1,492);event(SAMPLE_SCREEN_MUTE);assert(p.v[15]);push();
+    event(SAMPLE_SCREEN_ERASE);assert(p.v[287]==0);step(3);turn(4);check(487,484,-1);
+    turn(1,true);check(495,492,-1);event(SAMPLE_SCREEN_MUTE);assert(p.v[15]);push();
     turn(3);check(-1,-1,-1);push();assert(p.actions.back().kind==Action::Save);
     turn(-1);push();step(-1);check(-1,-1,-1);assert(p.keys()==0);push();assert(p.lane==4);
     p.edited=true;event(SAMPLE_SCREEN_ERASE);assert(p.actions.back().kind==Action::Restore);
+    p.cancelSelection();
+    p.view=Panel::Tone;p.toneSection=0;p.lane=1;p.loading=true;
+    check(-1,-1,-1);turn(1);assert(p.actions.empty() && p.keys()==0);
+    p.loading=false;p.view=Panel::Play;p.page=0;
+    turn(1);assert(p.due);p.cancelSelection();assert(!p.due && p.target<0);
     int count=0;
     for(int w:{240,320}) for(int h:{160,218}) {
         std::vector<uint32_t> pix((w+1)*h,0xdeadbeef);

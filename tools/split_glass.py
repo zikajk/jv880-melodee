@@ -9,11 +9,18 @@ out.mkdir(exist_ok=True)
 pages, sections = [], []
 
 def section(scope, title, *rows):
-    controls = []
+    groups = [[]]
     entries = []
     for name, *cells in rows:
         assert len(cells) <= 3
         row = []
+        # EDIT de-duplicates per page and packs left to right. End a page
+        # before a repeated envelope control or after a short row.
+        controls = groups[-1]
+        ids = {str(c[0]) for c in cells if c is not None}
+        if len(controls) % 3 or any(c['id'] in ids for c in controls):
+            controls = []
+            groups.append(controls)
         for cell in cells + [None]*(3-len(cells)):
             if cell is None:
                 row.append('{-1,""}')
@@ -24,8 +31,10 @@ def section(scope, title, *rows):
             controls.append(dict(id=str(idx), label=label))
         entries.append('{"%s",{%s}}' % (name, ','.join(row)))
     sections.append('{"%s",%d,{%s}}' % (title, len(rows), ','.join(entries)))
-    if controls:
-        pages.append(dict(name=(scope+' '+title).strip(), params=controls))
+    for i, controls in enumerate(groups):
+        if controls:
+            suffix = f' {i + 1}' if len(groups) > 1 else ''
+            pages.append(dict(name=(scope+' '+title).strip()+suffix, params=controls))
 
 section('', 'FILTER', ('', (3,'CUTOFF'), (4,'RESO'), (5,'ENV DEP')))
 section('', 'SHAPE', ('', (7,'ATTACK'), (8,'DECAY'), (9,'SUSTAIN')))
@@ -37,8 +46,8 @@ for i in range(4):
     section(t, 'WAVE', ('WAVE', (b,'GROUP'), (b+2,'FXM'), (b+3,'FXM DEP')))
     def env(time, level, depth, amp=False):
         return [('ENV %d'%(k+1), (x+7 if amp and k==3 else time+k, 'TIME '+str(k+1)),
-                 None if amp and k==3 else (level+k, 'LEVEL '+str(k+1)),
-                 (depth, 'LEVEL' if amp else 'ENV DEP')) for k in range(4)]
+                 (depth,'LEVEL') if amp and k==3 else (level+k, 'LEVEL '+str(k+1)),
+                 None if amp and k==3 else (depth, 'LEVEL' if amp else 'ENV DEP')) for k in range(4)]
     section(t, 'PITCH', ('MAIN', (b+4,'COARSE'), (b+5,'FINE'), (x+6,'ENV DEP')), *env(b+10,b+6,x+6))
     section(t, 'FILTER', ('MAIN', (x,'CUTOFF'), (x+1,'RESO'), (x+2,'MODE')), *env(b+18,b+14,x+3))
     section(t, 'AMP', ('MAIN', (x+4,'LEVEL'), (x+5,'PAN')), *env(b+25,b+22,x+4,True))

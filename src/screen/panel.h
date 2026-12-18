@@ -47,6 +47,10 @@ struct Panel {
     bool right=true;
     int bank=0, pick=-1, target=-1, pendingFav=-1, playingFav=-1;
     bool loading=false;
+    int confirmSlot=-1;
+    void cancelSelection() {
+        due=confirm=0; target=pendingFav=confirmSlot=-1; actions.clear(); dirty();
+    }
     long long due=0, confirm=0, until=0, dropUntil=0, touchedUntil=0;
     int touched=-1;
     std::deque<Action> actions;
@@ -69,7 +73,7 @@ struct Panel {
         return ready && row()<part().count ? part().rows[row()].cell : nullptr;
     }
     void controls(uint32_t* ids) const {
-        const Cell* c=cells();
+        const Cell* c=loading?nullptr:cells();
         for(int i=0;i<3;i++) ids[i]=c && c[i].id>=0?uint32_t(c[i].id):SAMPLE_SCREEN_NO_CONTROL;
     }
     bool isWave() const { return view==Tone && toneSection==0; }
@@ -125,6 +129,7 @@ struct Panel {
             if(fast && view==Tone) lane=bound(lane+delta,4);
             else if(isWave()) {
                 if(!waveNames.empty() && group==v[waveId()-1]) set(waveId(),bound(v[waveId()]+delta,int(waveNames.size())));
+                else notice("NO WAVES",now);
             } else {
                 int& r=view==Tone?toneRows[toneSection]:patchRows[patchSection];
                 r=bound(r+delta,part().count);
@@ -140,7 +145,7 @@ struct Panel {
         }
     }
     void input(const sample_screen_input_t& e,long long now) {
-        if(!ready || banks.size()<2) return;
+        if(!ready || banks.size()<2 || loading) return;
         dirty(); touched=-1; until=0; message.clear();
         if(e.kind!=SAMPLE_SCREEN_ERASE) confirm=0;
         if(e.kind==SAMPLE_SCREEN_WHEEL) wheel(e.value,e.shift!=0,now);
@@ -159,9 +164,9 @@ struct Panel {
             int id=13+tone(); set(id,!v[id]);
         } else if(e.kind==SAMPLE_SCREEN_ERASE && (keys()&SAMPLE_SCREEN_KEY_ERASE)) {
             if(view==Browse) {
-                if(now<confirm) {
+                if(now<confirm && confirmSlot==selectedFav()) {
                     actions.push_back({Action::Remove,selectedFav()}); confirm=0; due=0; pendingFav=-1; pick=-1;
-                } else { confirm=now+2000; notice("ERASE AGAIN TO DELETE",now,2000); }
+                } else { confirmSlot=selectedFav(); confirm=now+2000; notice("ERASE AGAIN TO DELETE",now,2000); }
             } else if(view==Play) {
                 due=0; target=pendingFav=-1; actions.push_back({Action::Restore});
             } else {

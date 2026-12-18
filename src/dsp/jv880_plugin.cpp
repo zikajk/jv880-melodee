@@ -14,7 +14,17 @@
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
-#include <pwd.h>
+#include "../storage.h"
+#include <new>
+#include <sys/stat.h>
+
+struct WorldLock {
+    pthread_mutex_t* mutex;
+    explicit WorldLock(pthread_mutex_t& m) : mutex(&m) { pthread_mutex_lock(mutex); }
+    void release() { if (mutex) pthread_mutex_unlock(mutex); mutex = nullptr; }
+    ~WorldLock() { release(); }
+    WorldLock(const WorldLock&) = delete;
+};
 #include <time.h>
 #include <dirent.h>
 #include <errno.h>
@@ -136,6 +146,7 @@ typedef struct {
     char filename[256];
     char name[64];          /* Short name like "01 Pop" */
     int patch_count;
+    uint32_t identity;
     uint32_t patches_offset;
     int first_global_index; /* First patch index in unified list */
     uint32_t rom_size;      /* ROM size (8MB or 2MB) */
@@ -180,22 +191,9 @@ enum LoadingPhase {
 
 /* Cache file structure */
 #define CACHE_MAGIC 0x4A563838  /* "JV88" */
-#define CACHE_VERSION 2  /* v2: added rom_size field */
+#define CACHE_VERSION 3
 #define CACHE_FILENAME "patch_cache.bin"
 
-typedef struct {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t rom1_size;
-    uint32_t rom2_size;
-    uint32_t waverom1_size;
-    uint32_t waverom2_size;
-    uint32_t expansion_count;
-    uint32_t total_patches;
-    uint32_t bank_count;
-} CacheHeader;
-
-/* Expansion file list for fingerprinting */
 #define MAX_EXP_FILES 64
 
 /* Parameter mapping constants */
@@ -721,6 +719,15 @@ typedef struct {
     /* Loading state */
     char loading_status[256];
     int loading_complete;
+    int loader_created;
+    int patch_failed;
+    int applied_patch;
+    int req_wave_card;
+    pthread_mutex_t world; // Emulator steps, state handoff, control queries and edits. Never taken by render.
+    unsigned int render_ticks;
+    struct LiveEvent { uint8_t bytes[3]; int size; } live[512];
+    unsigned live_in, live_out, lost_midi;
+    int emergency;
     int loading_phase;
     int loading_subindex;
     int warmup_count;
@@ -744,9 +751,9 @@ typedef struct {
 
     /* Threading */
     pthread_t emu_thread;
-    volatile int thread_running;
+    int thread_running;
     pthread_t load_thread;
-    volatile int load_thread_running;
+    int load_thread_running;
 
     /* Audio ring buffer (lock-free, see AUDIO_RING_SIZE): ring_write is stored only by the emulator thread, ring_read only by
      * render_block; each side reads the other's index with v2_ring_load(). */
@@ -772,8 +779,8 @@ typedef struct {
     /* MIDI queue */
     uint8_t midi_queue[MIDI_QUEUE_SIZE][MIDI_MSG_MAX_LEN];
     int midi_queue_len[MIDI_QUEUE_SIZE];
-    volatile int midi_write;
-    volatile int midi_read;
+    int midi_write; // the emulator and controller hold world when touching this queue
+    int midi_read;
 
     /* Other settings */
     int octave_transpose;
@@ -795,7 +802,7 @@ typedef struct {
 
     /* Audio diagnostics */
     int underrun_count;
-    int render_count;
+    unsigned int render_count;
     int min_buffer_level;
 
     /* Macro behavior selector (absolute-anchored vs relative-reset).
@@ -860,8 +867,15 @@ static void* v2_load_thread_func(void *arg);
 static void* v2_emu_thread_func(void *arg);
 /* Forward declarations for v2 expansion functions */
 static void v2_scan_expansion_files(jv880_instance_t *inst);
+static void translate_midi(void*, const uint8_t*, int, int);
 static int v2_load_cache(jv880_instance_t *inst);
 static void v2_save_cache(jv880_instance_t *inst);
+static uint32_t card_hash(const uint8_t* bytes, size_t n) {
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < n; ++i) hash = (hash ^ bytes[i]) * 16777619u;
+    return hash;
+}
+
 static int v2_scan_expansion_rom(jv880_instance_t *inst, const char *filename, ExpansionInfo *info);
 static void v2_scan_expansions(jv880_instance_t *inst);
 static void v2_build_patch_list(jv880_instance_t *inst);
@@ -988,7 +1002,9 @@ static int v2_scan_expansion_rom(jv880_instance_t *inst, const char *filename, E
         return 0;
     }
 
-    fread(scrambled, 1, rom_size, f);
+    if (fread(scrambled, 1, rom_size, f) != rom_size) {
+        free(scrambled); free(unscrambled_data); fclose(f); return 0;
+    }
     fclose(f);
 
     unscramble_rom(scrambled, unscrambled_data, rom_size);
@@ -998,9 +1014,9 @@ static int v2_scan_expansion_rom(jv880_instance_t *inst, const char *filename, E
     uint32_t patches_offset = unscrambled_data[0x8f] |
                               (unscrambled_data[0x8e] << 8) |
                               (unscrambled_data[0x8d] << 16) |
-                              (unscrambled_data[0x8c] << 24);
+                              ((uint32_t)unscrambled_data[0x8c] << 24);
 
-    if (patch_count <= 0 || patch_count > MAX_PATCHES_PER_EXP || patches_offset >= rom_size) {
+    if (patch_count <= 0 || patch_count > MAX_PATCHES_PER_EXP || patches_offset >= rom_size || (uint32_t)patch_count > (rom_size - patches_offset) / PATCH_SIZE) {
         fprintf(stderr, "JV880 v2: Invalid expansion %s\n", filename);
         free(unscrambled_data);
         return 0;
@@ -1013,21 +1029,7 @@ static int v2_scan_expansion_rom(jv880_instance_t *inst, const char *filename, E
     info->rom_size = rom_size;
     info->unscrambled = unscrambled_data;
 
-    /* Debug: show header bytes and first patch preview */
-    fprintf(stderr, "JV880 v2: Scanned %s: %d patches at offset 0x%x\n",
-            info->name, patch_count, patches_offset);
-    fprintf(stderr, "JV880 v2: Header bytes 0x66-0x67: %02X %02X, 0x8c-0x8f: %02X %02X %02X %02X\n",
-            unscrambled_data[0x66], unscrambled_data[0x67],
-            unscrambled_data[0x8c], unscrambled_data[0x8d],
-            unscrambled_data[0x8e], unscrambled_data[0x8f]);
-
-    /* Check first patch at patches_offset */
-    char first_patch_name[13];
-    memcpy(first_patch_name, &unscrambled_data[patches_offset], 12);
-    first_patch_name[12] = '\0';
-    fprintf(stderr, "JV880 v2: First patch at 0x%x: name='%s', byte26=0x%02X\n",
-            patches_offset, first_patch_name, unscrambled_data[patches_offset + 26]);
-
+    info->identity = card_hash(unscrambled_data, rom_size);
     return 1;
 }
 
@@ -1196,12 +1198,17 @@ static int v2_load_expansion_data(jv880_instance_t *inst, int exp_index) {
         return 0;
     }
 
-    fread(scrambled, 1, exp->rom_size, f);
+    if (fread(scrambled, 1, exp->rom_size, f) != exp->rom_size || fgetc(f) != EOF) {
+        free(scrambled); free(unscrambled_data); fclose(f); return 0;
+    }
     fclose(f);
 
     unscramble_rom(scrambled, unscrambled_data, exp->rom_size);
     free(scrambled);
 
+    if (card_hash(unscrambled_data, exp->rom_size) != exp->identity) {
+        free(unscrambled_data); return 0;
+    }
     exp->unscrambled = unscrambled_data;
     fprintf(stderr, "JV880 v2: Loaded expansion %s on demand\n", exp->name);
     return 1;
@@ -1328,6 +1335,7 @@ static void v2_write_patch(jv880_instance_t *inst, int global_index, const uint8
     }
 
     /* Ensure patch mode in NVRAM */
+    inst->applied_patch = global_index;
     inst->mcu->nvram[NVRAM_MODE_OFFSET] = 1;
 
     v2_queue_patch_reload(inst);
@@ -1345,6 +1353,7 @@ static int v2_request_patch(jv880_instance_t *inst, int global_index, const Patc
     int needs_card = p->expansion_index >= 0 &&
                      (p->expansion_index != inst->current_expansion || !inst->expansions[p->expansion_index].unscrambled);
     if (needs_card || inst->req_pending || inst->req_busy) {   /* (before the emulator thread exists it waits for it) */
+        inst->req_wave_card = p->expansion_index;
         inst->req_patch = global_index;
         inst->req_has_bytes = bytes != NULL;
         if (bytes) memcpy(inst->req_bytes, bytes, PATCH_SIZE);
@@ -1428,9 +1437,13 @@ static void v2_emu_take_patch_request(jv880_instance_t *inst) {
 
     if (inst->patches && idx >= 0 && idx < inst->total_patches && !inst->performance_mode) {
         const PatchInfo *p = &inst->patches[idx];
-        if (p->expansion_index >= 0)
-            v2_load_expansion_to_emulator(inst, p->expansion_index);   /* no-op when that card is already in */
-        if (!inst->performance_mode) {   /* (a switch to performance mode during the load keeps its own NVRAM mode) */
+        int card = inst->req_wave_card;
+        if (card >= 0) v2_load_expansion_to_emulator(inst, card);
+        if (card >= 0 && (inst->current_expansion != card || !inst->expansions[card].unscrambled)) {
+            inst->patch_failed = 1;
+            inst->current_patch = inst->applied_patch;
+            v2_browse_follow_patch(inst);
+        } else if (!inst->performance_mode) {   /* (a switch to performance mode during the load keeps its own NVRAM mode) */
             v2_write_patch(inst, idx, has ? bytes : NULL);
             /* the patch only now replaces the one before it: a link overlay switched on meanwhile belonged to that one */
             inst->link_tones = 0;
@@ -1474,6 +1487,7 @@ static void v2_select_patch_bytes(jv880_instance_t *inst, int global_index, cons
     }
 
     PatchInfo *p = &inst->patches[global_index];
+    inst->patch_failed = 0;
     inst->current_patch = global_index;
     /* The BANKS lists follow every patch pick (BANK -/+, the bank value, a restored state, not only "preset"): the browsed
      * bank then differs from the current patch's bank only while the user is browsing, which "preset" relies on. */
@@ -1509,148 +1523,71 @@ static void v2_select_patch_bytes(jv880_instance_t *inst, int global_index, cons
     jv_debug("[v2_select_patch] Complete\n");
 }
 
-static void chown_to_ableton(const char *path) {
-    struct passwd *pw = getpwnam("ableton");
-    if (pw) chown(path, pw->pw_uid, pw->pw_gid);
+// Only cache expansion metadata and labels. Never deserialize pointers, paths,
+// patch indices or bank offsets. Rebuild them from verified lengths on load.
+struct CachedCard {
+    char file[256];
+    int64_t modified;
+    uint32_t size, identity, offset, count;
+    char names[MAX_PATCHES_PER_EXP][PATCH_NAME_LEN + 1];
+};
+static int64_t card_time(jv880_instance_t* inst, const char* file) {
+    std::string path = std::string(inst->module_dir) + "/roms/expansions/" + file;
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 ? st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec : -1;
 }
-
-/* v2: Save cache */
-static void v2_save_cache(jv880_instance_t *inst) {
-    char cache_path[1024];
-    snprintf(cache_path, sizeof(cache_path), "%s/roms/%s", inst->module_dir, CACHE_FILENAME);
-
-    FILE *f = fopen(cache_path, "wb");
-    if (!f) {
-        fprintf(stderr, "JV880 v2: Failed to save cache to %s: %s\n", cache_path, strerror(errno));
-        return;
+static void v2_save_cache(jv880_instance_t* inst) {
+    if (!inst->expansion_count || inst->expansion_file_count != inst->expansion_count) return;
+    std::vector<CachedCard> cards(inst->expansion_count);
+    for (int i=0; i<inst->expansion_count; ++i) {
+        auto& c = cards[i]; auto& x = inst->expansions[i];
+        snprintf(c.file, sizeof c.file, "%s", x.filename);
+        c.modified = card_time(inst, c.file);
+        c.size = x.rom_size; c.identity = x.identity; c.offset = x.patches_offset; c.count = x.patch_count;
+        for (int j=0; j<x.patch_count; ++j)
+            memcpy(c.names[j], inst->patches[x.first_global_index + j].name, sizeof c.names[j]);
     }
-
-    CacheHeader hdr;
-    hdr.magic = CACHE_MAGIC;
-    hdr.version = CACHE_VERSION;
-
-    char path[1024];
-    v2_rom_path(inst, "jv880_rom1.bin", path, sizeof(path));
-    hdr.rom1_size = v2_get_file_size(path);
-    v2_rom_path(inst, "jv880_rom2.bin", path, sizeof(path));
-    hdr.rom2_size = v2_get_file_size(path);
-    v2_rom_path(inst, "jv880_waverom1.bin", path, sizeof(path));
-    hdr.waverom1_size = v2_get_file_size(path);
-    v2_rom_path(inst, "jv880_waverom2.bin", path, sizeof(path));
-    hdr.waverom2_size = v2_get_file_size(path);
-
-    hdr.expansion_count = inst->expansion_count;
-    hdr.total_patches = inst->total_patches;
-    hdr.bank_count = inst->bank_count;
-
-    fwrite(&hdr, sizeof(hdr), 1, f);
-    fwrite(&inst->expansion_file_count, sizeof(inst->expansion_file_count), 1, f);
-    for (int i = 0; i < inst->expansion_file_count; i++) {
-        fwrite(inst->expansion_files[i], sizeof(inst->expansion_files[0]), 1, f);
-        fwrite(&inst->expansion_sizes[i], sizeof(inst->expansion_sizes[0]), 1, f);
-    }
-
-    for (int i = 0; i < inst->expansion_count; i++) {
-        fwrite(inst->expansions[i].filename, sizeof(inst->expansions[i].filename), 1, f);
-        fwrite(inst->expansions[i].name, sizeof(inst->expansions[i].name), 1, f);
-        fwrite(&inst->expansions[i].patch_count, sizeof(inst->expansions[i].patch_count), 1, f);
-        fwrite(&inst->expansions[i].patches_offset, sizeof(inst->expansions[i].patches_offset), 1, f);
-        fwrite(&inst->expansions[i].first_global_index, sizeof(inst->expansions[i].first_global_index), 1, f);
-        fwrite(&inst->expansions[i].rom_size, sizeof(inst->expansions[i].rom_size), 1, f);
-    }
-
-    fwrite(inst->patches, sizeof(PatchInfo), inst->total_patches, f);
-    fwrite(inst->bank_starts, sizeof(inst->bank_starts[0]), inst->bank_count, f);
-    fwrite(inst->bank_names, sizeof(inst->bank_names[0]), inst->bank_count, f);
-
-    fclose(f);
-    chown_to_ableton(cache_path);
-    fprintf(stderr, "JV880 v2: Saved cache\n");
+    const size_t size = cards.size() * sizeof(CachedCard);
+    uint32_t header[] = {CACHE_MAGIC, CACHE_VERSION, uint32_t(cards.size()), card_hash((uint8_t*)cards.data(), size)};
+    glass::replaceFile(std::string(inst->module_dir) + "/roms/" CACHE_FILENAME, [&](FILE* f) {
+        return fwrite(header,sizeof header,1,f)==1 && fwrite(cards.data(),size,1,f)==1;
+    });
 }
-
-/* v2: Load cache */
-static int v2_load_cache(jv880_instance_t *inst) {
-    char cache_path[1024];
-    snprintf(cache_path, sizeof(cache_path), "%s/roms/%s", inst->module_dir, CACHE_FILENAME);
-
-    FILE *f = fopen(cache_path, "rb");
+static int v2_load_cache(jv880_instance_t* inst) {
+    const int n = inst->expansion_file_count;
+    if (!n || n > MAX_EXPANSIONS) return 0;
+    std::string path = std::string(inst->module_dir) + "/roms/" CACHE_FILENAME;
+    FILE* f = fopen(path.c_str(), "rb");
     if (!f) return 0;
-
-    CacheHeader hdr;
-    if (fread(&hdr, sizeof(hdr), 1, f) != 1 ||
-        hdr.magic != CACHE_MAGIC ||
-        hdr.version != CACHE_VERSION) {
-        fclose(f);
-        return 0;
-    }
-
-    char path[1024];
-    v2_rom_path(inst, "jv880_rom1.bin", path, sizeof(path));
-    if (v2_get_file_size(path) != hdr.rom1_size) { fclose(f); return 0; }
-    v2_rom_path(inst, "jv880_rom2.bin", path, sizeof(path));
-    if (v2_get_file_size(path) != hdr.rom2_size) { fclose(f); return 0; }
-    v2_rom_path(inst, "jv880_waverom1.bin", path, sizeof(path));
-    if (v2_get_file_size(path) != hdr.waverom1_size) { fclose(f); return 0; }
-    v2_rom_path(inst, "jv880_waverom2.bin", path, sizeof(path));
-    if (v2_get_file_size(path) != hdr.waverom2_size) { fclose(f); return 0; }
-
-    int cached_exp_count;
-    if (fread(&cached_exp_count, sizeof(cached_exp_count), 1, f) != 1 ||
-        cached_exp_count != inst->expansion_file_count) {
-        fclose(f);
-        return 0;
-    }
-
-    for (int i = 0; i < cached_exp_count; i++) {
-        char cached_name[256];
-        uint32_t cached_size;
-        fread(cached_name, sizeof(cached_name), 1, f);
-        fread(&cached_size, sizeof(cached_size), 1, f);
-
-        int found = 0;
-        for (int j = 0; j < inst->expansion_file_count; j++) {
-            if (strcmp(cached_name, inst->expansion_files[j]) == 0 &&
-                cached_size == inst->expansion_sizes[j]) {
-                found = 1;
-                break;
-            }
-        }
-        if (!found) { fclose(f); return 0; }
-    }
-
-    inst->expansion_count = hdr.expansion_count;
-    inst->total_patches = hdr.total_patches;
-    inst->bank_count = hdr.bank_count;
-
-    for (int i = 0; i < inst->expansion_count; i++) {
-        fread(inst->expansions[i].filename, sizeof(inst->expansions[i].filename), 1, f);
-        fread(inst->expansions[i].name, sizeof(inst->expansions[i].name), 1, f);
-        fread(&inst->expansions[i].patch_count, sizeof(inst->expansions[i].patch_count), 1, f);
-        fread(&inst->expansions[i].patches_offset, sizeof(inst->expansions[i].patches_offset), 1, f);
-        fread(&inst->expansions[i].first_global_index, sizeof(inst->expansions[i].first_global_index), 1, f);
-        fread(&inst->expansions[i].rom_size, sizeof(inst->expansions[i].rom_size), 1, f);
-        inst->expansions[i].unscrambled = nullptr;
-    }
-
-    free(inst->patches);
-    inst->patches = (PatchInfo *)calloc(inst->total_patches > 0 ? inst->total_patches : 1,
-                                        sizeof(PatchInfo));
-    if (!inst->patches) {
-        fprintf(stderr, "JV880 v2: Failed to allocate patches array from cache (%d entries)\n",
-                inst->total_patches);
-        inst->total_patches = 0;
-        inst->bank_count = 0;
-        fclose(f);
-        return 0;
-    }
-
-    fread(inst->patches, sizeof(PatchInfo), inst->total_patches, f);
-    fread(inst->bank_starts, sizeof(inst->bank_starts[0]), inst->bank_count, f);
-    fread(inst->bank_names, sizeof(inst->bank_names[0]), inst->bank_count, f);
-
+    std::vector<CachedCard> cards(n);
+    const size_t size = cards.size() * sizeof(CachedCard);
+    uint32_t header[4];
+    bool ok = fread(header,sizeof header,1,f)==1 && header[0]==CACHE_MAGIC && header[1]==CACHE_VERSION &&
+              header[2]==unsigned(n) && fread(cards.data(),size,1,f)==1 && fgetc(f)==EOF && !ferror(f) &&
+              header[3]==card_hash((const uint8_t*)cards.data(),size);
     fclose(f);
-    fprintf(stderr, "JV880 v2: Loaded cache (%d patches, %d banks, %d expansions)\n",
-            inst->total_patches, inst->bank_count, inst->expansion_count);
+    if (!ok) return 0;
+    bool seen[MAX_EXPANSIONS]{};
+    for (const auto& c : cards) {
+        if (!memchr(c.file,0,sizeof c.file) || (c.size!=EXPANSION_SIZE_8MB && c.size!=EXPANSION_SIZE_2MB) ||
+            !c.count || c.count>MAX_PATCHES_PER_EXP || c.offset>=c.size || c.count>(c.size-c.offset)/PATCH_SIZE) return 0;
+        int j = 0;
+        while (j<n && strcmp(c.file,inst->expansion_files[j])) ++j;
+        if (j==n || seen[j] || c.size!=inst->expansion_sizes[j] || c.modified<0 || c.modified!=card_time(inst,c.file)) return 0;
+        seen[j] = true;
+        for (unsigned k=0; k<c.count; ++k) if (c.names[k][PATCH_NAME_LEN]) return 0;
+    }
+    inst->expansion_count = n;
+    for (int i=0; i<n; ++i) {
+        const auto& c = cards[i]; auto& x = inst->expansions[i];
+        memcpy(x.filename,c.file,sizeof x.filename);
+        extract_expansion_name(x.filename,x.name,sizeof x.name);
+        x.rom_size=c.size; x.identity=c.identity; x.patches_offset=c.offset; x.patch_count=c.count;
+    }
+    v2_build_patch_list(inst);
+    if (!inst->patches) { inst->expansion_count=0; return 0; }
+    for (int i=0; i<n; ++i) for (unsigned j=0; j<cards[i].count; ++j)
+        memcpy(inst->patches[inst->expansions[i].first_global_index+j].name,cards[i].names[j],PATCH_NAME_LEN+1);
     return 1;
 }
 
@@ -1742,7 +1679,7 @@ static void* v2_load_thread_func(void *arg) {
                  "Mini-JV: out of memory loading ROMs.");
         inst->rom_loaded = 0;
         inst->initialized = 1;   /* so get_error is reachable */
-        inst->load_thread_running = 0;
+        __atomic_store_n(&inst->load_thread_running, 0, __ATOMIC_RELEASE);
         return NULL;
     }
 
@@ -1757,14 +1694,7 @@ static void* v2_load_thread_func(void *arg) {
     ok = ok && v2_load_rom(inst, "jv880_waverom2.bin", waverom2, 0x200000);
 
     /* NVRAM is optional */
-    char nvram_path[1024];
-    v2_rom_path(inst, "jv880_nvram.bin", nvram_path, sizeof(nvram_path));
-    FILE *nf = fopen(nvram_path, "rb");
-    if (nf) {
-        fread(nvram, 1, NVRAM_SIZE, nf);
-        fclose(nf);
-        fprintf(stderr, "JV880 v2: Loaded NVRAM\n");
-    }
+    ok = ok && v2_load_rom(inst, "jv880_nvram.bin", nvram, NVRAM_SIZE);
 
     if (!ok) {
         fprintf(stderr, "JV880 v2: ROM loading failed\n");
@@ -1781,7 +1711,7 @@ static void* v2_load_thread_func(void *arg) {
         /* NOT loading_complete: there is nothing more coming. is_loading reads
          * the error and answers "0", so the host stops waiting and shows the
          * error instead of a Loading screen that never resolves. */
-        inst->load_thread_running = 0;
+        __atomic_store_n(&inst->load_thread_running, 0, __ATOMIC_RELEASE);
         return NULL;
     }
 
@@ -1812,6 +1742,12 @@ static void* v2_load_thread_func(void *arg) {
         snprintf(inst->loading_status, sizeof(inst->loading_status), "Scanning expansions...");
         v2_scan_expansions(inst);
         v2_build_patch_list(inst);
+        if (!inst->patches || !inst->total_patches) {
+            snprintf(inst->load_error, sizeof(inst->load_error), "Cannot allocate patch list");
+            snprintf(inst->loading_status, sizeof(inst->loading_status), "Out of memory");
+            __atomic_store_n(&inst->load_thread_running, 0, __ATOMIC_RELEASE);
+            return nullptr;
+        }
         v2_save_cache(inst);
     }
 
@@ -1878,6 +1814,7 @@ static void* v2_load_thread_func(void *arg) {
     /* Start emulation thread - set initialized BEFORE pthread_create so
      * render_block and on_midi can start working with the pre-filled buffer
      * while the emu_thread starts up */
+    WorldLock publish(inst->world);
     inst->thread_running = 1;
     inst->initialized = 1;
     /*
@@ -1940,23 +1877,21 @@ static void* v2_load_thread_func(void *arg) {
             pthread_attr_destroy(&attr);
         }
     }
-    if (!emu_started)
-        pthread_create(&inst->emu_thread, NULL, v2_emu_thread_func, inst);
-
-    inst->loading_complete = 1;
-    snprintf(inst->loading_status, sizeof(inst->loading_status),
-             "Ready: %d patches in %d banks", inst->total_patches, inst->bank_count);
-
-    /* Apply any pending state that was queued during loading */
+    if (!emu_started && pthread_create(&inst->emu_thread, NULL, v2_emu_thread_func, inst) != 0) {
+        inst->thread_running = 0;
+        snprintf(inst->load_error, sizeof(inst->load_error), "Cannot start emulator");
+        snprintf(inst->loading_status, sizeof(inst->loading_status), "Start failed");
+        __atomic_store_n(&inst->load_thread_running, 0, __ATOMIC_RELEASE);
+        return nullptr;
+    }
     if (inst->pending_state_valid) {
-        fprintf(stderr, "JV880 v2: Applying deferred state restoration\n");
         inst->pending_state_valid = 0;
-        /* Re-call set_param now that loading is complete */
         v2_set_param(inst, "state", inst->pending_state);
     }
-
+    snprintf(inst->loading_status, sizeof(inst->loading_status), "Ready: %d patches", inst->total_patches);
+    __atomic_store_n(&inst->loading_complete, 1, __ATOMIC_RELEASE);
     fprintf(stderr, "JV880 v2: Ready!\n");
-    inst->load_thread_running = 0;
+    __atomic_store_n(&inst->load_thread_running, 0, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -2002,6 +1937,8 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
         pthread_mutexattr_setprotocol(&ma, PTHREAD_PRIO_INHERIT);
         pthread_mutex_init(&inst->ring_mutex, &ma);
         pthread_mutex_init(&inst->req_mutex, &ma);   /* also reached from render_block (a pick after a mode switch) */
+        pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&inst->world, &ma);
         pthread_mutexattr_destroy(&ma);
     }
     inst->ring_target = RING_TARGET_MIN;
@@ -2021,7 +1958,12 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
      * load thread opens a window that did not exist before; an un-started
      * emulator reads as zeros, a NULL one is a crash on the SPI callback.
      */
-    inst->mcu = new MCU();
+    inst->mcu = new (std::nothrow) MCU();
+    if (!inst->mcu) {
+        snprintf(inst->load_error, sizeof(inst->load_error), "No memory for emulator");
+        snprintf(inst->loading_status, sizeof(inst->loading_status), "Out of memory");
+        return inst;
+    }
 
     /*
      * EVERYTHING ELSE HAPPENS ON THE LOAD THREAD.
@@ -2057,7 +1999,7 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
         /* Nothing will ever load. Say so rather than sitting at is_loading=1
          * forever -- that is the same contract the ROMs-missing path keeps. */
         fprintf(stderr, "JV880 v2: Failed to start load thread\n");
-        inst->load_thread_running = 0;
+        __atomic_store_n(&inst->load_thread_running, 0, __ATOMIC_RELEASE);
         snprintf(inst->load_error, sizeof(inst->load_error),
                  "Mini-JV: could not start loader thread.");
         snprintf(inst->loading_status, sizeof(inst->loading_status), "Load failed");
@@ -2066,6 +2008,7 @@ static void* v2_create_instance(const char *module_dir, const char *json_default
     }
 
     fprintf(stderr, "JV880 v2: Instance created (ROMs loading in background)\n");
+    inst->loader_created = 1;
     return inst;
 }
 
@@ -2077,14 +2020,13 @@ static void v2_destroy_instance(void *instance) {
     fprintf(stderr, "JV880 v2: Destroying instance\n");
 
     /* Stop load thread */
-    if (inst->load_thread_running) {
-        inst->load_thread_running = 0;
+    if (inst->loader_created) {
         pthread_join(inst->load_thread, NULL);
     }
 
     /* Stop emulator thread */
     if (inst->thread_running) {
-        inst->thread_running = 0;
+        __atomic_store_n(&inst->thread_running, 0, __ATOMIC_RELEASE);
         pthread_join(inst->emu_thread, NULL);
     }
 
@@ -2124,6 +2066,7 @@ static void v2_destroy_instance(void *instance) {
         }
     }
 
+    pthread_mutex_destroy(&inst->world);
     pthread_mutex_destroy(&inst->ring_mutex);
     pthread_mutex_destroy(&inst->req_mutex);
     free(inst);
@@ -2256,7 +2199,16 @@ static void* v2_emu_thread_func(void *arg) {
     }
 #endif /* JV880_PERF_STATS */
 
-    while (inst->thread_running) {
+    while (__atomic_load_n(&inst->thread_running, __ATOMIC_ACQUIRE)) {
+        WorldLock step(inst->world);
+        unsigned ticks = __atomic_exchange_n(&inst->render_ticks, 0u, __ATOMIC_RELAXED);
+        while (ticks-- && (inst->pending_perf_select || inst->pending_patch_select)) {
+            if (inst->warmup_remaining > 0) break;
+            if (inst->pending_perf_select > 0 && !--inst->pending_perf_select)
+                v2_select_performance(inst, inst->current_performance);
+            if (inst->pending_patch_select > 0 && !--inst->pending_patch_select)
+                v2_select_patch(inst, inst->current_patch);
+        }
         /* A patch that needs another card (or that was picked while such a load was on its way): load the card, reset and
          * write the patch here, between two emulator steps. See v2_request_patch. */
         v2_emu_take_patch_request(inst);
@@ -2287,30 +2239,42 @@ static void* v2_emu_thread_func(void *arg) {
         }
 
         /* Process MIDI queue */
+        // Never wrap the UART writer over unread bytes or split a SysEx.
+        auto fits = [&](unsigned len) {
+            auto& m = *inst->mcu;
+            return m.midi_ready && len < (m.uart_read_ptr + uart_buffer_size - m.uart_write_ptr - 1) % uart_buffer_size + 1;
+        };
+        if (__atomic_exchange_n(&inst->emergency, 0, __ATOMIC_ACQUIRE)) {
+            inst->midi_read = inst->midi_write;
+            __atomic_store_n(&inst->live_out, __atomic_load_n(&inst->live_in, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+            for (int ch=0; ch<16; ++ch) for (int cc : {64, 123}) {
+                uint8_t off[] = {uint8_t(0xb0 | ch), uint8_t(cc), 0};
+                translate_midi(inst, off, 3, 0);
+            }
+        }
+        for (int n=0; n<128; ++n) {
+            unsigned r = inst->live_out;
+            if (r == __atomic_load_n(&inst->live_in, __ATOMIC_ACQUIRE) || (inst->midi_write+1)%MIDI_QUEUE_SIZE == inst->midi_read) break;
+            auto& e = inst->live[r % 512];
+            translate_midi(inst,e.bytes,e.size,0);
+            __atomic_store_n(&inst->live_out, r+1, __ATOMIC_RELEASE);
+        }
         while (inst->midi_read != inst->midi_write) {
             int idx = inst->midi_read;
+            if (!fits(inst->midi_queue_len[idx])) break;
             inst->mcu->postMidiSC55(inst->midi_queue[idx], inst->midi_queue_len[idx]);
-            inst->midi_read = (inst->midi_read + 1) % MIDI_QUEUE_SIZE;
+            inst->midi_read = (idx + 1) % MIDI_QUEUE_SIZE;
         }
-
-        /* Check for pending parameter mapping SysEx */
-        if (inst->map_sysex_len > 0) {
+        if (inst->map_sysex_len > 0 && fits(inst->map_sysex_len)) {
             inst->mcu->postMidiSC55(inst->map_sysex_pending, inst->map_sysex_len);
             inst->map_sysex_len = 0;
         }
 
-        /* Check if we need more audio.
-         * Sleep ~1ms when the ring is full: the consumer drains 128 frames
-         * per ~2.9ms, so 64 frames free takes ~1.45ms.  A 50us poll here
-         * meant ~20k wakeups/s of syscall+scheduler overhead on the A72,
-         * which dominated the thread's CPU once emulation got cheaper.
-         * Latency is unaffected: the ring is already at max fill when we
-         * sleep, and 1ms of drain (~44 frames) is refilled in well under
-         * a millisecond of emulation. */
         if (v2_ring_available(inst) >= v2_ring_target(inst)) {   /* filled to the target (see AUDIO_RING_SIZE) */
 #if JV880_PERF_STATS
             inst->perf_sleep_iters++;
 #endif
+            step.release();
             usleep(1000);
             continue;
         }
@@ -2773,6 +2737,24 @@ static void v2_queue_part_sysex(jv880_instance_t *inst, int partIdx, int paramId
 
 /* v2: MIDI handler */
 static void v2_on_midi(void *instance, const uint8_t *msg, int len, int source) {
+    auto* inst = static_cast<jv880_instance_t*>(instance);
+    if (!inst || !msg || len < 1 || len > 3 || !__atomic_load_n(&inst->loading_complete, __ATOMIC_ACQUIRE)) return;
+    (void)source;
+    unsigned w = inst->live_in;
+    unsigned used = w - __atomic_load_n(&inst->live_out, __ATOMIC_ACQUIRE);
+    int kind = msg[0] & 0xf0;
+    bool release = kind == 0x80 || (kind == 0x90 && len == 3 && !msg[2]) ||
+                   (kind == 0xb0 && len == 3 && (msg[1] >= 120 || (msg[1] == 64 && msg[2] < 64)));
+    if (used >= (release ? 512u : 448u)) {
+        __atomic_add_fetch(&inst->lost_midi, 1u, __ATOMIC_RELAXED);
+        if (release) __atomic_store_n(&inst->emergency, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    auto& e = inst->live[w % 512];
+    memcpy(e.bytes, msg, len); e.size = len;
+    __atomic_store_n(&inst->live_in, w + 1, __ATOMIC_RELEASE);
+}
+static void translate_midi(void *instance, const uint8_t *msg, int len, int source) {
     jv880_instance_t *inst = (jv880_instance_t*)instance;
     if (!inst || !inst->initialized) return;
     (void)source;
@@ -3159,12 +3141,9 @@ static void v2_write_one_tone_param(jv880_instance_t *inst, int toneIdx,
             }
             return;
         case TP_BITFIELD:
-            v = clamp_int(atoi(val), 0, p->bit_mask);
+            v = !strcmp(paramName, "fxmdepth") ? clamp_int(atoi(val),1,16)-1 : clamp_int(atoi(val),0,p->bit_mask);
             *b = (*b & ~(p->bit_mask << p->bit_shift)) | ((v & p->bit_mask) << p->bit_shift);
-            if (strcmp(paramName, "fxmdepth") == 0 && v > 0)
-                v2_queue_tone_sysex(inst, toneIdx, p->sysex_idx, v - 1, p->two_byte);
-            else
-                v2_queue_tone_sysex(inst, toneIdx, p->sysex_idx, v, p->two_byte);
+            v2_queue_tone_sysex(inst, toneIdx, p->sysex_idx, v, p->two_byte);
             return;
         case TP_BOOL:
             v = (strcmp(val, "On") == 0 || atoi(val)) ? 1 : 0;
@@ -3441,6 +3420,20 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
         return;
     }
     /* The wave number never runs past its table (internal 129; the loaded card's own count). */
+    if (inst->mcu && !strncmp(key,"nvram_tone_",11) && strlen(key)>12 && !strcmp(key+12,"_wavegroup")) {
+        int tone=key[11]-'0', group=atoi(val);
+        const uint8_t* table;
+        if (tone<0 || tone>=4 || group<0 || group>3) return;
+        int count=v2_wave_table(inst,group,&table);
+        if (!count) return; // unavailable card, retain the previous pair
+        int previous=inst->mcu->nvram[NVRAM_PATCH_OFFSET+26+84*tone+1];
+        if (previous>=count) {
+            char number[16], k[40];
+            snprintf(number,sizeof number,"%d",count-1);
+            snprintf(k,sizeof k,"nvram_tone_%d_wavenumber",tone);
+            v2_set_param(inst,k,number);
+        }
+    }
     char wclamp[16];
     if (inst->mcu && strncmp(key, "nvram_tone_", 11) == 0 && strlen(key) > 12 && strcmp(key + 12, "_wavenumber") == 0) {
         int t = key[11] - '0', grp, num;
@@ -3495,15 +3488,6 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
 
     /* State restore from patch save */
     if (strcmp(key, "state") == 0) {
-        /* If loading isn't complete, queue the state for later application */
-        if (!inst->loading_complete) {
-            strncpy(inst->pending_state, val, sizeof(inst->pending_state) - 1);
-            inst->pending_state[sizeof(inst->pending_state) - 1] = '\0';
-            inst->pending_state_valid = 1;
-            fprintf(stderr, "JV880 v2: Queued state for deferred restoration\n");
-            return;
-        }
-
         float f;
         /* The working patch (the edited patch as hex), decoded before anything is picked: it has to go with the patch
          * pick in one step (see v2_request_patch). A string of the wrong length or with a byte that does not parse is
@@ -3526,6 +3510,24 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             }
         }
         int picked = 0;
+        int saved_card = -1, saved_index = -1;
+        float hi, lo, local;
+        if (json_get_number(val,"card_hi",&hi)==0) {
+            if (json_get_number(val,"card_lo",&lo) || json_get_number(val,"card_local",&local) ||
+                hi<0 || hi>65535 || lo<0 || lo>65535 || local < -1 || local >= MAX_PATCHES_PER_EXP) {
+                inst->patch_failed = 1; return;
+            }
+            uint32_t identity = (uint32_t(hi) << 16) | uint32_t(lo);
+            for (int i=0; i<inst->expansion_count; ++i) {
+                auto& card = inst->expansions[i];
+                if (card.identity == identity && local < card.patch_count) {
+                    saved_card = i;
+                    if (local >= 0) saved_index = card.first_global_index + int(local);
+                    break;
+                }
+            }
+            if (saved_card < 0) { inst->patch_failed = 1; return; }
+        }
         /* Restore mode first */
         if (json_get_number(val, "mode", &f) == 0) {
             v2_set_mode(inst, (int)f);
@@ -3558,9 +3560,19 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             }
         } else {
             if (json_get_number(val, "preset", &f) == 0) {
-                int preset = (int)f;
-                if (preset >= 0 && preset < inst->total_patches) {
-                    v2_select_patch_bytes(inst, preset, have_patch ? decoded : NULL);
+                int preset = saved_index >= 0 ? saved_index : int(f);
+                if (preset < 0 || preset >= inst->total_patches) { inst->patch_failed = 1; return; }
+                {
+                    auto target = inst->patches[preset];
+                    if (saved_card >= 0 && saved_index < 0 && target.expansion_index < 0) {
+                        // Internal patch edited to use a card waveform.
+                        target.expansion_index = saved_card;
+                        inst->current_patch = preset;
+                        inst->patch_failed = 0;
+                        v2_browse_follow_patch(inst);
+                        if (!v2_request_patch(inst,preset,&target,have_patch ? decoded : nullptr))
+                            v2_write_patch(inst,preset,have_patch ? decoded : nullptr);
+                    } else v2_select_patch_bytes(inst, preset, have_patch ? decoded : NULL);
                     picked = 1;
                 }
             }
@@ -3608,6 +3620,7 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
         v2_set_param(inst, "preset", num);
         return;
     }
+    if (!strcmp(key,"factory_reload")) { v2_select_patch(inst,atoi(val)); return; }
     if (strcmp(key, "preset") == 0) {
         int idx = atoi(val);
         if (idx >= 0 && idx < inst->total_patches && idx != inst->current_patch) {
@@ -4027,7 +4040,6 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
         if (f) {
             fwrite(inst->mcu->nvram, 1, NVRAM_SIZE, f);
             fclose(f);
-            chown_to_ableton(path);
             fprintf(stderr, "JV880 v2: Saved NVRAM to %s\n", path);
         } else {
             fprintf(stderr, "JV880 v2: Failed to save NVRAM to %s\n", path);
@@ -4050,8 +4062,7 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             if (f) {
                 fwrite(inst->mcu->nvram, 1, NVRAM_SIZE, f);
                 fclose(f);
-                chown_to_ableton(path);
-            }
+                }
         }
     } else if (strncmp(key, "load_from_slot_", 15) == 0 && inst->mcu) {
         /* Load user patch from slot 1-64 (menu items) */
@@ -4088,8 +4099,7 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             if (f) {
                 fwrite(inst->mcu->nvram, 1, NVRAM_SIZE, f);
                 fclose(f);
-                chown_to_ableton(path);
-            }
+                }
         }
     } else if (strcmp(key, "do_save_to_slot") == 0 && inst->mcu) {
         /* Save to slot - triggered by items_param/select_param UI pattern */
@@ -4109,8 +4119,7 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             if (f) {
                 fwrite(inst->mcu->nvram, 1, NVRAM_SIZE, f);
                 fclose(f);
-                chown_to_ableton(path);
-            }
+                }
         }
     } else if (strcmp(key, "do_save_to_perf_slot") == 0 && inst->mcu) {
         /* Save the temp performance to one of the 16 Internal slots, then
@@ -4136,8 +4145,7 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             if (f) {
                 fwrite(inst->mcu->nvram, 1, NVRAM_SIZE, f);
                 fclose(f);
-                chown_to_ableton(path);
-            }
+                }
         }
     } else if (strcmp(key, "do_load_from_slot") == 0 && inst->mcu) {
         /* Load from slot - triggered by items_param/select_param UI pattern */
@@ -4174,8 +4182,7 @@ static void v2_set_param(void *instance, const char *key, const char *val) {
             if (f) {
                 fwrite(inst->mcu->nvram, 1, NVRAM_SIZE, f);
                 fclose(f);
-                chown_to_ableton(path);
-            }
+                }
         }
     } else if (strcmp(key, "load_slot") == 0 && inst->mcu) {
         /* Load slot browser - selecting a slot loads that patch */
@@ -4669,6 +4676,23 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
             }
         }
 
+        if (!inst->performance_mode && inst->current_patch >= 0 && inst->current_patch < inst->total_patches) {
+            auto& target = inst->patches[inst->current_patch];
+            int card = target.expansion_index;
+            if (card < 0 && (inst->current_expansion >= 0 || inst->req_pending)) {
+                uint8_t patch[PATCH_SIZE];
+                if (v2_state_patch_bytes(inst,patch)) for (int t=0; t<4; ++t)
+                    if ((patch[26 + 84*t] & 3) != 0) card = inst->req_pending ? inst->req_wave_card : inst->current_expansion;
+            }
+            if (card >= 0 && card < inst->expansion_count && written < buf_len-100) {
+                uint32_t id = inst->expansions[card].identity;
+                written += snprintf(buf+written,buf_len-written,",\"card_hi\":%u,\"card_lo\":%u,\"card_local\":%d",
+                                    id>>16,id&65535u,target.expansion_index < 0 ? -1 : target.local_patch_index);
+            }
+        }
+        // Match the flat readouts to the patch just copied, even if a macro
+        // changed inside the normal 50 ms tone-cache interval.
+        inst->tone_cache_valid = 0;
         /* Flat native-int param values so schwung-manager's bulk init path
          * (sendAllParamsAtOnce, which reads this "state" key) can seed the
          * graphical remote UI — without these it forwards only the fields
@@ -4779,9 +4803,10 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
     }
     if (strcmp(key, "audio_diag") == 0) {
         int avail = v2_ring_available(inst);
-        return snprintf(buf, buf_len, "underruns=%d renders=%d ring=%d/%d min=%d",
-                inst->underrun_count, inst->render_count, avail, AUDIO_RING_SIZE,
-                inst->min_buffer_level);
+        return snprintf(buf, buf_len, "underruns=%d renders=%u ring=%d/%d min=%d midi_lost=%u",
+                __atomic_load_n(&inst->underrun_count, __ATOMIC_RELAXED), __atomic_load_n(&inst->render_count, __ATOMIC_RELAXED),
+                avail, AUDIO_RING_SIZE, __atomic_load_n(&inst->min_buffer_level, __ATOMIC_RELAXED),
+                __atomic_load_n(&inst->lost_midi, __ATOMIC_RELAXED));
     }
     if (strcmp(key, "polyphony") == 0) {
         return snprintf(buf, buf_len, "28");
@@ -5859,7 +5884,7 @@ static int v2_get_param(void *instance, const char *key, char *buf, int buf_len)
 /* v2: Get error - returns error message if module is in error state */
 static int v2_get_error(void *instance, char *buf, int buf_len) {
     jv880_instance_t *inst = (jv880_instance_t*)instance;
-    if (!inst || !inst->load_error[0]) return 0;  /* No error */
+    if (!inst || __atomic_load_n(&inst->load_thread_running, __ATOMIC_ACQUIRE) || !inst->load_error[0]) return 0;  /* No error */
 
     int len = strlen(inst->load_error);
     if (len >= buf_len) len = buf_len - 1;
@@ -5871,30 +5896,20 @@ static int v2_get_error(void *instance, char *buf, int buf_len) {
 /* v2: Render block */
 static void v2_render_block(void *instance, int16_t *out, int frames) {
     jv880_instance_t *inst = (jv880_instance_t*)instance;
-    if (!inst || !inst->initialized || !inst->thread_running || !inst->loading_complete) {
+    if (!inst || !__atomic_load_n(&inst->loading_complete, __ATOMIC_ACQUIRE)) {
         memset(out, 0, frames * 2 * sizeof(int16_t));
         return;
     }
 
     /* The ring's only consumer: no lock, nothing that can block (this is the host's audio thread). */
     int avail = v2_ring_available(inst);
-    /* A host that renders faster than real time (bounce, export, project preview) drains the ring faster than the emulator
-     * thread refills it, and the padded silence is heard as static. Give the emulator thread a moment to catch up (bounded:
-     * 200 ms, then pad as before). Not while a card loads or after a reset: the silence is expected then. */
-    if (avail < frames && !(inst->warmup_remaining > 0 || __atomic_load_n(&inst->req_busy, __ATOMIC_RELAXED))) {
-        for (int w = 0; w < 2000 && avail < frames; w++) {
-            usleep(100);
-            avail = v2_ring_available(inst);
-        }
-    }
+    // Live and unknown hosts never wait for the producer.
     int to_read = (avail < frames) ? avail : frames;
 
     /* Track buffer levels for diagnostics */
-    inst->render_count++;
-    if (avail < inst->min_buffer_level || inst->min_buffer_level == 0) {
-        inst->min_buffer_level = avail;
-    }
-
+    __atomic_add_fetch(&inst->render_count, 1u, __ATOMIC_RELAXED);
+    int minimum = __atomic_load_n(&inst->min_buffer_level, __ATOMIC_RELAXED);
+    if (avail < minimum || !minimum) __atomic_store_n(&inst->min_buffer_level, avail, __ATOMIC_RELAXED);
     int rd = inst->ring_read;
     for (int i = 0; i < to_read; i++) {
         out[i * 2 + 0] = inst->audio_ring[rd * 2 + 0] >> OUTPUT_GAIN_SHIFT;
@@ -5906,42 +5921,52 @@ static void v2_render_block(void *instance, int16_t *out, int frames) {
     /* Pad with silence if underrun. Only counted here: the emulator thread writes the log line. Not counted while a card
      * is being loaded or the emulator warms up after a reset: the silence is expected then, and counting every block of it
      * would bury the underruns that matter. */
-    if (to_read < frames && !(inst->warmup_remaining > 0 || __atomic_load_n(&inst->req_busy, __ATOMIC_RELAXED))) {
-        __atomic_store_n(&inst->underrun_count, inst->underrun_count + 1, __ATOMIC_RELAXED);
-        inst->min_buffer_level = 9999;  /* Reset for next period */
+    if (to_read < frames && !__atomic_load_n(&inst->req_busy, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&inst->underrun_count, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&inst->min_buffer_level, 9999, __ATOMIC_RELAXED);
     }
     for (int i = to_read; i < frames; i++) {
         out[i * 2 + 0] = 0;
         out[i * 2 + 1] = 0;
     }
 
-    /* Handle deferred selections - only after warmup is complete */
-    if (inst->warmup_remaining <= 0) {
-        /* Handle deferred performance selection after mode switch has been processed */
-        if (inst->pending_perf_select > 0) {
-            inst->pending_perf_select--;
-            if (inst->pending_perf_select == 0) {
-                /* Mode switch has had time to process, now select performance */
-                jv_debug("[v2_render_block] Executing deferred performance select: %d\n",
-                        inst->current_performance);
-                v2_select_performance(inst, inst->current_performance);
-            }
-        }
+    __atomic_add_fetch(&inst->render_ticks, 1u, __ATOMIC_RELAXED);
+}
 
-        /* Handle deferred patch selection after mode switch has been processed */
-        if (inst->pending_patch_select > 0) {
-            inst->pending_patch_select--;
-            if (inst->pending_patch_select == 0) {
-                /* Mode switch has had time to process, now select patch */
-                jv_debug("[v2_render_block] Executing deferred patch select: %d\n",
-                        inst->current_patch);
-                v2_select_patch(inst, inst->current_patch);
-            }
+static void control_set(void *instance, const char* key, const char* value) {
+    auto* inst = static_cast<jv880_instance_t*>(instance);
+    if (!inst) return;
+    if (!strcmp(key, "host_block")) { v2_set_param(inst, key, value); return; }
+    WorldLock lock(inst->world);
+    if (__atomic_load_n(&inst->load_thread_running, __ATOMIC_ACQUIRE)) {
+        if (!strcmp(key, "state")) {
+            snprintf(inst->pending_state, sizeof(inst->pending_state), "%s", value);
+            inst->pending_state_valid = 1;
         }
-
-        /* A patch on another expansion card is no longer loaded from here (file read, unscramble, 16 MB of copying and an
-         * emulator reset on the audio thread): v2_select_patch posts it to the emulator thread. See v2_request_patch. */
+        return;
     }
+    if (inst->loading_complete) v2_set_param(inst, key, value);
+}
+static int control_get(void *instance, const char* key, char* buf, int size) {
+    auto* inst = static_cast<jv880_instance_t*>(instance);
+    if (!inst) return -1;
+    WorldLock lock(inst->world);
+    if (__atomic_load_n(&inst->load_thread_running, __ATOMIC_ACQUIRE)) {
+        if (!strcmp(key,"loading_status")) return snprintf(buf,size,"Loading ROMs...");
+        if (!strcmp(key,"is_loading")) return snprintf(buf,size,"1");
+        return -1;
+    }
+    if (!strcmp(key,"patch_failed")) {
+        int failed = inst->patch_failed; inst->patch_failed = 0;
+        return snprintf(buf,size,"%d",failed);
+    }
+    if (!strcmp(key,"patch_pending")) return snprintf(buf,size,"%d",v2_patch_load_pending(inst));
+    if (!inst->loading_complete) {
+        if (!strcmp(key,"loading_status")) return snprintf(buf,size,"%s",inst->loading_status);
+        if (!strcmp(key,"is_loading") || !strcmp(key,"loading_complete")) return snprintf(buf,size,"0");
+        return -1;
+    }
+    return v2_get_param(inst, key, buf, size);
 }
 
 /* v2 API struct */
@@ -5950,8 +5975,8 @@ static plugin_api_v2_t jv880_api_v2 = {
     v2_create_instance,
     v2_destroy_instance,
     v2_on_midi,
-    v2_set_param,
-    v2_get_param,
+    control_set,
+    control_get,
     v2_get_error,
     v2_render_block
 };
